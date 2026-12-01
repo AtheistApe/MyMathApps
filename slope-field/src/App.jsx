@@ -1,6 +1,22 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
-import { parse, compile } from 'mathjs'
-import { Download, Trash2, Play, Sliders, Info, ChevronDown } from 'lucide-react'
+import { parse } from 'mathjs'
+import { Download, Trash2, Play, ChevronDown } from 'lucide-react'
+
+// ============================================================================
+// Slope Field — Math 252, College of San Mateo
+//
+// Architecture overview:
+//   - Math layer (pure functions): compileF, evalF, isAutonomous,
+//     findEquilibria, rk4Step, integrate, pickIsoclineValues,
+//     traceIsoclineColumns, niceStep, formatTick, escapeXml, buildSVG
+//   - React component (App): owns UI state, memoizes derived data, runs
+//     two canvas-painting effects (field + overlay) and the SVG export
+//   - Two stacked canvases: a lower "field" canvas that paints the grid,
+//     slope field, isoclines, equilibrium lines, and phase line, and an
+//     upper "overlay" canvas for the user's solution curves and hover UI.
+//     Splitting them means mouse movement only repaints the overlay, not
+//     the expensive field.
+// ============================================================================
 
 // ----- Presets -----
 const PRESETS = [
@@ -16,20 +32,28 @@ const PRESETS = [
   { name: 'Pendulum-ish', f: '-sin(y) - 0.1 * y', tMin: 0, tMax: 12, yMin: -4, yMax: 4 },
 ]
 
-// ----- Math utilities -----
+// ============================================================================
+// Math utilities (pure functions, independent of React)
+// ============================================================================
 
+// Parse and compile a user-supplied expression y' = f(t, y) into a form we can
+// evaluate quickly. Also smoke-tests it at (t=0, y=0) so syntax errors surface
+// immediately. Returns { code, error }: on success code is callable via
+// evalF(code, t, y); on failure code is null and error is a human-readable
+// message the UI shows under the equation box.
 function compileF(expr) {
   try {
-    const node = parse(expr)
-    const code = node.compile()
-    // test eval
-    code.evaluate({ t: 0, y: 0 })
-    return { code, error: null, node }
+    const code = parse(expr).compile()
+    code.evaluate({ t: 0, y: 0 })  // smoke test — throws on bad syntax
+    return { code, error: null }
   } catch (e) {
-    return { code: null, error: e.message, node: null }
+    return { code: null, error: e.message }
   }
 }
 
+// Evaluate a compiled expression at (t, y). Returns NaN on any failure
+// (division by zero, log of negative, etc.) so callers can use a single
+// isFinite() guard rather than try/catch everywhere.
 function evalF(code, t, y) {
   try {
     const v = code.evaluate({ t, y })
@@ -93,16 +117,18 @@ function findEquilibria(code, yMin, yMax) {
       continue
     }
     if (a * b < 0) {
-      // bisect
+      // Sign change bracketed between (lo, hi): refine via 60 bisection
+      // iterations. Only the sign of f at the LEFT endpoint (fa) matters
+      // for deciding which half to keep; we don't need to track fb.
       let lo = yMin + ((yMax - yMin) * i) / N
       let hi = yMin + ((yMax - yMin) * (i + 1)) / N
-      let fa = a, fb = b
+      let fa = a
       for (let k = 0; k < 60; k++) {
         const mid = 0.5 * (lo + hi)
         const fm = evalF(code, 0, mid)
         if (!isFinite(fm)) break
         if (fm === 0 || hi - lo < 1e-12) { lo = hi = mid; break }
-        if (fa * fm < 0) { hi = mid; fb = fm } else { lo = mid; fa = fm }
+        if (fa * fm < 0) { hi = mid } else { lo = mid; fa = fm }
       }
       roots.push(0.5 * (lo + hi))
     }
@@ -128,7 +154,10 @@ function findEquilibria(code, yMin, yMax) {
   })
 }
 
-// RK4 with adaptive-ish step (halving on big derivative).
+// Classical RK4 one step: four slope evaluations (k1..k4) weighted so the
+// local error is O(h^5), global O(h^4). Returns null if any k_i is undefined
+// (e.g., log of negative) so the caller can stop cleanly rather than
+// propagating NaN.
 function rk4Step(code, t, y, h) {
   const k1 = evalF(code, t, y)
   if (!isFinite(k1)) return null
@@ -141,6 +170,22 @@ function rk4Step(code, t, y, h) {
   return y + (h / 6) * (k1 + 2 * k2 + 2 * k3 + k4)
 }
 
+// Integrate the IVP y(t0) = y0 from t0 to tEnd using RK4 with simple step
+// halving. direction is +1 for forward or -1 for backward; signed h flips to
+// match. yBounds is used for two purposes: setting the "huge jump" rejection
+// threshold, and for stopping once the solution leaves a padded y-window
+// (so an unbounded solution doesn't integrate forever off-screen).
+//
+// Singularity handling (crucial for equations like y' = -t/y near y=0):
+//   - Pre-step check: refuse to step from a point where |f| is already
+//     pathological ("slope blowup" means ~ vertical on screen).
+//   - Adaptive halving: shrink hh up to 8 times when a step's jump is too big.
+//   - Post-halving guard: if the jump is STILL huge, reject the step rather
+//     than committing a garbage value.
+//   - Mid-step scan: sample f at 4 interior points plus the endpoint; if any
+//     is undefined or pathological, bail BEFORE appending the bad endpoint.
+// Combined, these keep solutions from crossing singularities and from
+// producing the noise artifact where the integrator thrashes near y=0.
 function integrate(code, t0, y0, tEnd, yBounds, direction = 1) {
   const pts = [[t0, y0]]
   const span = Math.abs(tEnd - t0)
@@ -209,7 +254,60 @@ function integrate(code, t0, y0, tEnd, yBounds, direction = 1) {
   return pts
 }
 
-// ----- Color palette -----
+// Trace an isocline f(t, y) = c over the plot window. We march across columns
+// of t and in each column scan the y-range for sign changes of (f - c), then
+// refine each bracket with 14 bisection iterations to pin down the root.
+// Returns an array of { t, roots[] }: the caller connects nearest-neighbor
+// roots between adjacent columns to form continuous curve segments.
+//
+// This is called from TWO places in the component — the main render effect
+// (drawing the fixed c-value isoclines) and the overlay render effect (drawing
+// the dynamic isocline through the cursor). Factoring it out keeps the two
+// paths in sync and makes the drawing code dramatically shorter.
+function traceIsoclineColumns(code, c, tMin, tMax, yMin, yMax, fineN = 280, yN = 220) {
+  const columns = []
+  for (let i = 0; i <= fineN; i++) {
+    const t = tMin + ((tMax - tMin) * i) / fineN
+    const roots = []
+    let prevY = null, prevVal = null
+    for (let j = 0; j <= yN; j++) {
+      const y = yMin + ((yMax - yMin) * j) / yN
+      const v = evalF(code, t, y) - c
+      if (prevVal !== null && isFinite(v) && isFinite(prevVal) && prevVal * v < 0) {
+        // Sign change bracketed between (prevY, y): bisect.
+        let a = prevY, b = y, fa = prevVal
+        for (let k = 0; k < 14; k++) {
+          const m = 0.5 * (a + b)
+          const fm = evalF(code, t, m) - c
+          if (!isFinite(fm)) break
+          if (fa * fm < 0) { b = m } else { a = m; fa = fm }
+        }
+        roots.push(0.5 * (a + b))
+      }
+      prevY = y
+      prevVal = v
+    }
+    columns.push({ t, roots })
+  }
+  return columns
+}
+
+// ============================================================================
+// UI constants — shared between the component, render effects, and SVG export
+// ============================================================================
+
+// Plot padding (pixels) — space reserved outside the actual plot area for
+// axis labels, tick marks, and axis titles. Defined at module scope so the
+// values aren't reallocated on every render; also used by buildSVG so the
+// exported SVG matches the on-screen layout exactly.
+const PAD_L = 56, PAD_R = 24, PAD_T = 24, PAD_B = 44
+
+// Width reserved for the phase-line panel when the equation is autonomous.
+// Set to 0 at component level when non-autonomous (no panel is drawn).
+const PHASE_LINE_WIDTH = 80
+
+// Color palette for successive solution curves. Picked for good contrast on
+// the warm cream plot background; wraps around after 10 curves.
 const COLORS = [
   '#c1432f', '#2f6fc1', '#4a8a3a', '#a3578f', '#c98c2a',
   '#3a8a8a', '#8a3a5e', '#5e8a3a', '#c14f7a', '#3a5e8a',
@@ -241,6 +339,15 @@ export default function App() {
   // Compile f
   const compiled = useMemo(() => compileF(expr), [expr])
 
+  // Clear any previously drawn solution curves when the equation changes.
+  // Solutions were integrated against the old equation; keeping them around
+  // after the equation changes shows stale, misleading curves. Presets also
+  // clear solutions explicitly, so this is a no-op in that path; this effect
+  // handles the case where the user edits the equation directly.
+  useEffect(() => {
+    setSolutions([])
+  }, [expr])
+
   // Detect autonomy
   const autonomous = useMemo(() => {
     if (autonomousOverride === 'on') return true
@@ -253,6 +360,15 @@ export default function App() {
     if (!autonomous || !compiled.code) return []
     return findEquilibria(compiled.code, yMin, yMax)
   }, [autonomous, compiled.code, yMin, yMax])
+
+  // Memoized set of isocline c-values. Picked by scanning f over the plot
+  // window (see pickIsoclineValues below). Depends only on the equation and
+  // window, so caching this avoids re-scanning when the user drags density
+  // or length sliders, or moves the mouse.
+  const isoclineValues = useMemo(() => {
+    if (!compiled.code) return [0]
+    return pickIsoclineValues(compiled.code, tMin, tMax, yMin, yMax)
+  }, [compiled.code, tMin, tMax, yMin, yMax])
 
   // ----- Resize handling -----
   useEffect(() => {
@@ -269,8 +385,10 @@ export default function App() {
   }, [])
 
   // ----- Coordinate transforms -----
-  const PAD_L = 56, PAD_R = 24, PAD_T = 24, PAD_B = 44
-  const phaseLineW = autonomous ? 80 : 0
+  // Phase-line panel takes a fixed slice of width when the equation is
+  // autonomous; otherwise its width is 0 and the plot stretches wider.
+  // PAD_* and PHASE_LINE_WIDTH are module-level constants (see above).
+  const phaseLineW = autonomous ? PHASE_LINE_WIDTH : 0
   const plotW = canvasSize.w - PAD_L - PAD_R - phaseLineW
   const plotH = canvasSize.h - PAD_T - PAD_B
 
@@ -280,6 +398,12 @@ export default function App() {
   const pxToY = useCallback(py => yMin + (1 - (py - PAD_T) / plotH) * (yMax - yMin), [yMin, yMax, plotH])
 
   // ----- Render slope field to canvas -----
+  // Paints the LOWER canvas. Order matters — later draws sit on top of earlier
+  // ones, so bg → grid → axes → tick labels → axis frame → axis names → slope
+  // field segments (and optional arrows) → isoclines (with labels) → phase
+  // line panel (if autonomous) → equilibrium horizontal lines (if autonomous).
+  // This effect is expensive (slope-field is density×density evals) but it
+  // doesn't need to re-run on mouse movement — that's what the overlay is for.
   useEffect(() => {
     const cv = fieldCanvasRef.current
     if (!cv || !compiled.code) return
@@ -417,15 +541,12 @@ export default function App() {
     // marching across columns of t, finding y-roots in each column, then
     // connecting nearest roots between adjacent columns.
     if (showIsoclines) {
-      const cValues = pickIsoclineValues(compiled.code, tMin, tMax, yMin, yMax)
       // Color by position: nullcline (c=0) bold black, others spread across a
       // cool→warm palette by index relative to zero.
       const isoPalette = ['#3a5e8a', '#3a8a8a', '#5e8a3a', '#c98c2a', '#c1432f', '#8a3a5e']
-      const fineN = 280
-      const yN = 220
       const maxGapY = (yMax - yMin) * 0.06
 
-      cValues.forEach((c, idx) => {
+      isoclineValues.forEach((c, idx) => {
         const isNull = Math.abs(c) < 1e-12
         const color = isNull ? '#1a1715' : isoPalette[idx % isoPalette.length]
         ctx.strokeStyle = color
@@ -434,29 +555,8 @@ export default function App() {
         ctx.lineCap = 'round'
         ctx.lineJoin = 'round'
 
-        const columns = []
-        for (let i = 0; i <= fineN; i++) {
-          const t = tMin + ((tMax - tMin) * i) / fineN
-          const roots = []
-          let prevY = null, prevVal = null
-          for (let j = 0; j <= yN; j++) {
-            const y = yMin + ((yMax - yMin) * j) / yN
-            const v = evalF(compiled.code, t, y) - c
-            if (prevVal !== null && isFinite(v) && isFinite(prevVal) && prevVal * v < 0) {
-              let a = prevY, b = y, fa = prevVal
-              for (let k = 0; k < 14; k++) {
-                const m = 0.5 * (a + b)
-                const fm = evalF(compiled.code, t, m) - c
-                if (!isFinite(fm)) break
-                if (fa * fm < 0) { b = m } else { a = m; fa = fm }
-              }
-              roots.push(0.5 * (a + b))
-            }
-            prevY = y
-            prevVal = v
-          }
-          columns.push({ t, roots })
-        }
+        // Trace f(t,y) = c as a list of columns of y-roots (see helper above).
+        const columns = traceIsoclineColumns(compiled.code, c, tMin, tMax, yMin, yMax)
 
         ctx.beginPath()
         for (let i = 0; i < columns.length - 1; i++) {
@@ -663,9 +763,14 @@ export default function App() {
       })
       ctx.setLineDash([])
     }
-  }, [compiled.code, tMin, tMax, yMin, yMax, density, lengthMul, showArrows, showIsoclines, autonomous, equilibria, canvasSize, plotW, plotH, xToPx, yToPx])
+  }, [compiled.code, tMin, tMax, yMin, yMax, density, lengthMul, showArrows, showIsoclines, autonomous, equilibria, isoclineValues, canvasSize, plotW, plotH, xToPx, yToPx])
 
   // ----- Render solution curves on overlay -----
+  // Paints the UPPER canvas, which sits on top of the field. Runs frequently:
+  // on every solutions change AND on every mouse move (via hoverPt). The field
+  // below is NOT repainted. Order of draws: solution curves (clipped to the
+  // plot area) → initial-condition dots → hover crosshair + dynamic isocline
+  // (only when the user is hovering) → cursor dot → floating value label.
   useEffect(() => {
     const cv = overlayCanvasRef.current
     if (!cv) return
@@ -721,33 +826,13 @@ export default function App() {
 
       // Dynamic isocline: f(t,y) = slopeHere through the cursor point.
       // Drawn before the crosshair so the dashed crosshair sits on top of it.
+      // NOTE: this recomputes on every mouse-move while hover is active and
+      // isoclines are shown — the bisection scan is ~60,000 evaluations.
+      // If this proves too slow in practice, throttle the hover state updates
+      // with requestAnimationFrame or memoize by rounded (t, y) bucket.
       if (showIsoclines && isFinite(slopeHere)) {
-        const c = slopeHere
-        const fineN = 280
-        const yN = 220
         const maxGapY = (yMax - yMin) * 0.06
-        const columns = []
-        for (let i = 0; i <= fineN; i++) {
-          const t = tMin + ((tMax - tMin) * i) / fineN
-          const roots = []
-          let prevY = null, prevVal = null
-          for (let j = 0; j <= yN; j++) {
-            const y = yMin + ((yMax - yMin) * j) / yN
-            const v = evalF(compiled.code, t, y) - c
-            if (prevVal !== null && isFinite(v) && isFinite(prevVal) && prevVal * v < 0) {
-              let a = prevY, b = y, fa = prevVal
-              for (let k = 0; k < 14; k++) {
-                const m = 0.5 * (a + b)
-                const fm = evalF(compiled.code, t, m) - c
-                if (!isFinite(fm)) break
-                if (fa * fm < 0) { b = m } else { a = m; fa = fm }
-              }
-              roots.push(0.5 * (a + b))
-            }
-            prevY = y; prevVal = v
-          }
-          columns.push({ t, roots })
-        }
+        const columns = traceIsoclineColumns(compiled.code, slopeHere, tMin, tMax, yMin, yMax)
         ctx.strokeStyle = '#2f6fc1'
         ctx.lineWidth = 2.2
         ctx.setLineDash([8, 4])
@@ -877,6 +962,10 @@ export default function App() {
   }
 
   // ----- Apply preset -----
+  // Updates everything (equation, window, clear, menu). The explicit
+  // setSolutions([]) is technically redundant now — the useEffect on [expr]
+  // above also clears solutions when the equation changes — but it's kept as
+  // a safety net and to make the intent self-evident when reading this handler.
   const applyPreset = (p) => {
     setExpr(p.f)
     setTMin(p.tMin); setTMax(p.tMax); setYMin(p.yMin); setYMax(p.yMax)
@@ -1257,6 +1346,9 @@ function labelKind(k) {
 
 // ----- Helpers -----
 
+// Round a target step size (span/8) to the nearest "nice" value — one of
+// 1, 2, 5 times a power of 10. Used for grid and tick spacing so the labels
+// are human-readable at any zoom level.
 function niceStep(span) {
   const raw = span / 8
   const exp = Math.floor(Math.log10(raw))
@@ -1269,6 +1361,9 @@ function niceStep(span) {
   return nice * Math.pow(10, exp)
 }
 
+// Format a tick value with just enough decimal places for the chosen step.
+// Values whose magnitude is below a tiny fraction of the step round to "0"
+// so we don't print "0.00" for a value that is genuinely at the axis.
 function formatTick(v, step) {
   if (Math.abs(v) < step * 1e-6) return '0'
   const decimals = Math.max(0, -Math.floor(Math.log10(step)) + (step < 1 ? 1 : 0))
@@ -1312,7 +1407,20 @@ function pickIsoclineValues(code, tMin, tMax, yMin, yMax) {
   return values.length > 0 ? values : [0]
 }
 
-// ----- SVG export -----
+// ============================================================================
+// SVG export
+// ============================================================================
+//
+// Mirrors every substantive visual element of the on-screen canvas:
+// background, grid, zero axes, slope field segments (with optional arrows),
+// isoclines, equilibrium horizontal lines, axis frame, tick labels, axis
+// names, solution curves, phase line panel (if autonomous), and title.
+//
+// Kept in lockstep with the canvas rendering by sharing helpers:
+// niceStep/formatTick for axes, traceIsoclineColumns for isoclines,
+// pickIsoclineValues for which c-values to draw. If a visual feature is
+// added to the canvas, it needs a matching path here for exported SVGs to
+// look the same as what's on screen.
 function buildSVG({ expr, tMin, tMax, yMin, yMax, density, lengthMul, compiled, autonomous, equilibria, solutions, showArrows, showIsoclines, canvasSize, PAD_L, PAD_R, PAD_T, PAD_B, phaseLineW, plotW, plotH }) {
   const xToPx = t => PAD_L + ((t - tMin) / (tMax - tMin)) * plotW
   const yToPx = y => PAD_T + (1 - (y - yMin) / (yMax - yMin)) * plotH
@@ -1377,11 +1485,11 @@ function buildSVG({ expr, tMin, tMax, yMin, yMax, density, lengthMul, compiled, 
   }
   parts.push(f)
 
-  // Isoclines (using the same auto-picked values as the canvas)
+  // Isoclines (using the same auto-picked values as the canvas, via the
+  // shared traceIsoclineColumns helper — keeps canvas and SVG in lockstep).
   if (showIsoclines) {
     const cValues = pickIsoclineValues(compiled.code, tMin, tMax, yMin, yMax)
     const isoPalette = ['#3a5e8a', '#3a8a8a', '#5e8a3a', '#c98c2a', '#c1432f', '#8a3a5e']
-    const fineN = 280, yN = 220
     const maxGapY = (yMax - yMin) * 0.06
     let iso = ''
     cValues.forEach((c, idx) => {
@@ -1389,28 +1497,7 @@ function buildSVG({ expr, tMin, tMax, yMin, yMax, density, lengthMul, compiled, 
       const color = isNull ? '#1a1715' : isoPalette[idx % isoPalette.length]
       const dash = isNull ? '' : ' stroke-dasharray="6,4"'
       const lw = isNull ? 2.6 : 2.0
-      const columns = []
-      for (let i = 0; i <= fineN; i++) {
-        const t = tMin + ((tMax - tMin) * i) / fineN
-        const roots = []
-        let prevY = null, prevVal = null
-        for (let j = 0; j <= yN; j++) {
-          const y = yMin + ((yMax - yMin) * j) / yN
-          const v = evalF(compiled.code, t, y) - c
-          if (prevVal !== null && isFinite(v) && isFinite(prevVal) && prevVal * v < 0) {
-            let a = prevY, b = y, fa = prevVal
-            for (let k = 0; k < 14; k++) {
-              const m = 0.5 * (a + b)
-              const fm = evalF(compiled.code, t, m) - c
-              if (!isFinite(fm)) break
-              if (fa * fm < 0) { b = m } else { a = m; fa = fm }
-            }
-            roots.push(0.5 * (a + b))
-          }
-          prevY = y; prevVal = v
-        }
-        columns.push({ t, roots })
-      }
+      const columns = traceIsoclineColumns(compiled.code, c, tMin, tMax, yMin, yMax)
       let segs = ''
       for (let i = 0; i < columns.length - 1; i++) {
         const colA = columns[i], colB = columns[i + 1]
